@@ -4393,11 +4393,11 @@ def admin_logout():
     run("DELETE FROM admin_sessions WHERE token=?", (tok,))
     return jsonify({'ok': True})
 
-# ---------------- staff sign-in (email only, no admin key) ----------------
+# ---------------- staff sign-in (email + emailed code, no admin key) ----------------
 # Staff accounts are allowlisted by email in staff_users. A staff sign-in
-# is email only: no password, no emailed code, no admin key is ever given
-# to staff. The old email-code endpoints below are kept but the admin page
-# no longer uses them.
+# is email + a 6-digit code emailed to that address: no password, no admin
+# key is ever given to staff. The old email-only /api/staff/login route was
+# removed 2026-12-02 — it let anyone who knew a staff email straight in.
 # Staff sessions are 12 hours, and staff can do everything the main
 # admin can except settings, connection tests and staff management
 # (see _main_admin_only). Staff read the same four list endpoints the
@@ -4449,23 +4449,9 @@ def staff_verify_code():
     return jsonify({'ok': True, 'staff_session': tok, 'expires_at': exp,
                     'role': urows[0]['role'], 'email': email})
 
-@app.post('/api/staff/login')
-@limiter.limit('10 per minute')
-def staff_login():
-    """Staff sign-in: email only -> staff session token. No password,
-    no emailed code, no admin key."""
-    d = request.get_json(force=True, silent=True) or {}
-    email = (d.get('email') or '').strip().lower()
-    urows = q("SELECT id, role FROM staff_users WHERE email=? AND active=1", (email,))
-    if not urows:
-        return jsonify({'ok': False, 'error': 'This email has no staff access.'}), 404
-    tok = secrets.token_hex(32)
-    exp = (datetime.now(LAGOS) + timedelta(hours=12)).isoformat(timespec='seconds')
-    run("INSERT INTO staff_sessions(token,staff_id,created,expires_at,last_seen) VALUES(?,?,?,?,?)",
-        (tok, urows[0]['id'], now_iso(), exp, now_iso()))
-    log_admin('staff_login', f'staff {email} signed in with email only')
-    return jsonify({'ok': True, 'staff_session': tok, 'expires_at': exp,
-                    'role': urows[0]['role'], 'email': email})
+# The old email-only /api/staff/login route was removed 2026-12-02: it let
+# anyone who knew a staff email straight in with no code. Staff sign-in is
+# now request-code + verify-code only (see above).
 
 @app.post('/api/staff/logout')
 def staff_logout():
