@@ -275,6 +275,7 @@ _SECURITY_COLS = (
     ("pin_locked_until TEXT", "users"),
     ("last_login_ip TEXT", "users"),
     ("login_2fa INTEGER DEFAULT 0", "users"),
+    ("blocked INTEGER DEFAULT 0", "users"),
 )
 
 def _try_security_migration():
@@ -302,18 +303,18 @@ def _try_security_migration():
             if USE_PG:
                 rows = q("SELECT table_name, column_name FROM information_schema.columns "
                          "WHERE (table_name='tokens' AND column_name IN ('expires_at','last_seen')) "
-                         "OR (table_name='users' AND column_name IN ('pin_fails','pin_locked_until','last_login_ip','login_2fa'))")
+                         "OR (table_name='users' AND column_name IN ('pin_fails','pin_locked_until','last_login_ip','login_2fa','blocked'))")
                 found = {(r['table_name'], r['column_name']) for r in rows}
                 need = {('tokens','expires_at'), ('tokens','last_seen'),
                         ('users','pin_fails'), ('users','pin_locked_until'), ('users','last_login_ip'),
-                        ('users','login_2fa')}
+                        ('users','login_2fa'), ('users','blocked')}
             else:
                 trows = [r['name'] for r in q("PRAGMA table_info(tokens)")]
                 urows = [r['name'] for r in q("PRAGMA table_info(users)")]
                 found = {('tokens',c) for c in trows} | {('users',c) for c in urows}
                 need = {('tokens','expires_at'), ('tokens','last_seen'),
                         ('users','pin_fails'), ('users','pin_locked_until'), ('users','last_login_ip'),
-                        ('users','login_2fa')}
+                        ('users','login_2fa'), ('users','blocked')}
             if need.issubset(found):
                 NEW_COLS_READY = True
                 return True
@@ -630,6 +631,11 @@ def auth(f):
                 run("DELETE FROM tokens WHERE token=?", (tok,))
                 return jsonify({'ok': False, 'error': 'Signed out after 3 minutes of inactivity.'}), 401
             run("UPDATE tokens SET last_seen=? WHERE token=?", (now, tok))
+            # Blocked user: kill this session at once, so buys and funding stop too.
+            _b = q("SELECT blocked FROM users WHERE id=?", (rows[0]['user_id'],))
+            if _b and _b[0].get('blocked'):
+                run("DELETE FROM tokens WHERE token=?", (tok,))
+                return jsonify({'ok': False, 'error': 'This account has been blocked. Contact Panther Data support.'}), 401
         g.user_id = rows[0]['user_id']
         return f(*a, **kw)
     return wrapper
@@ -1465,6 +1471,8 @@ def login():
             rows = cand
     if not rows or not check_password_hash(rows[0]['pass_hash'], pw):
         return jsonify({'ok': False, 'error': 'Wrong username or password. Try again.'}), 401
+    if rows[0].get('blocked'):
+        return jsonify({'ok': False, 'error': 'This account has been blocked. Contact Panther Data support.'}), 403
     if not rows[0].get('email_verified'):
         return jsonify({'ok': False, 'error': 'Please verify your email first — check your inbox for the code.',
                         'verify_required': True, 'user_id': rows[0]['id']}), 403
@@ -1516,6 +1524,11 @@ def verify_login_code():
     user = get_user(uid)
     if not user:
         return jsonify({'ok': False, 'error': 'Account not found. Sign in again.'}), 404
+    if NEW_COLS_READY:
+        # Blocked between login and code entry: never issue a session.
+        _b = q("SELECT blocked FROM users WHERE id=?", (uid,))
+        if _b and _b[0].get('blocked'):
+            return jsonify({'ok': False, 'error': 'This account has been blocked. Contact Panther Data support.'}), 403
     rows = q("SELECT * FROM email_codes WHERE user_id=? AND purpose='login'", (uid,))
     chash = hashlib.sha256(code.encode()).hexdigest()
     if not rows or rows[0]['code_hash'] != chash:
@@ -3805,7 +3818,7 @@ def bilal_requery():
 @admin_export_auth
 def admin_users():
     return jsonify({'ok': True, 'users': q(
-        "SELECT id,name,username,phone,email,email_verified,wallet,created,referred_by FROM users ORDER BY id DESC LIMIT 500")})
+        "SELECT id,name,username,phone,email,email_verified,blocked,wallet,created,referred_by FROM users ORDER BY id DESC LIMIT 500")})
 
 @app.post('/api/admin/wallet')
 @admin_session_auth
@@ -4181,7 +4194,7 @@ def admin_user():
     try: uid = int(request.args.get('id') or 0)
     except Exception: uid = 0
     try:
-        rows = q("SELECT id,name,username,phone,email,email_verified,wallet,created,"
+        rows = q("SELECT id,name,username,phone,email,email_verified,blocked,wallet,created,"
                  "monnify_ref,monnify_acct,monnify_bank,monnify_acct_name,login_2fa "
                  "FROM users WHERE id=?", (uid,))
     except Exception:
@@ -4192,6 +4205,7 @@ def admin_user():
         return jsonify({'ok': False, 'error': 'User not found.'}), 404
     u = dict(rows[0])
     u['login_2fa'] = 1 if u.get('login_2fa') else 0
+    u['blocked'] = 1 if u.get('blocked') else 0
     cnt = q("SELECT COUNT(*) c FROM transactions WHERE user_id=?", (uid,))
     u['tx_count'] = cnt[0]['c'] if cnt else 0
     u['recent'] = q("SELECT id,type,service,description,amount,direction,status,reference,created "
@@ -4237,6 +4251,27 @@ def admin_user_pin():
         run("UPDATE users SET tx_pin_hash=? WHERE id=?", (generate_password_hash(pin), uid))
     log_admin('user_pin', f'user {uid} PIN reset by admin')
     return jsonify({'ok': True})
+
+@app.post('/api/admin/user-block')
+@admin_session_auth
+def admin_user_block():
+    """Block or unblock a user. A blocked user cannot sign in, and any
+    active session is killed at once, so buys stop too. Unblocking
+    restores the account exactly as it was. Logged in admin_logs."""
+    if not NEW_COLS_READY:
+        return jsonify({'ok': False, 'error': 'Please try again in a minute — the update is still applying.'}), 503
+    d = request.get_json(force=True, silent=True) or {}
+    try: uid = int(d.get('user_id') or 0)
+    except Exception: uid = 0
+    blocked = bool(d.get('blocked'))
+    if not q("SELECT id FROM users WHERE id=?", (uid,)):
+        return jsonify({'ok': False, 'error': 'User not found.'}), 404
+    run("UPDATE users SET blocked=? WHERE id=?", (1 if blocked else 0, uid))
+    if blocked:
+        run("DELETE FROM tokens WHERE user_id=?", (uid,))
+    log_admin('user_block' if blocked else 'user_unblock',
+              f"user {uid} {'blocked' if blocked else 'unblocked'} by admin")
+    return jsonify({'ok': True, 'blocked': blocked})
 
 @app.post('/api/admin/transaction-resolve')
 @admin_session_auth
