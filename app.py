@@ -1305,6 +1305,14 @@ def ping():
     No customer data, no auth."""
     return jsonify({'ok': True})
 
+ALLOWED_SIGNUP_DOMAINS = ('gmail.com', 'yahoo.com')
+
+def _signup_domain_allowed(email):
+    """Sign-up is Gmail/Yahoo only (2026-12-03, referral-fraud fix): codes are
+    never sent to any other domain. The caller returns a generic error that
+    never names the rule."""
+    return (email or '').strip().lower().rsplit('@', 1)[-1] in ALLOWED_SIGNUP_DOMAINS
+
 @app.post('/api/signup')
 @limiter.limit('5 per minute')
 def signup():
@@ -1318,6 +1326,8 @@ def signup():
     if not re.match(r'^[A-Za-z0-9_]{3,20}$', username):
         return jsonify({'ok': False, 'error': 'Choose a username (3–20 letters, numbers or _).'}), 400
     if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email): return jsonify({'ok': False, 'error': 'Enter a valid email address.'}), 400
+    if not _signup_domain_allowed(email):
+        return jsonify({'ok': False, 'error': 'Could not create your account. Try again.'}), 400
     if not re.match(r'^0\d{10}$', phone): return jsonify({'ok': False, 'error': 'Enter a valid 11-digit phone number.'}), 400
     if not re.match(r'^\d{4}$', pin):
         return jsonify({'ok': False, 'error': 'Create a 4-digit transaction PIN.'}), 400
@@ -1436,6 +1446,8 @@ def resend_code():
         return jsonify({'ok': False, 'error': 'Account not found. Sign up again.'}), 404
     if user.get('email_verified'):
         return jsonify({'ok': False, 'error': 'Email already verified. Sign in.'}), 400
+    if not _signup_domain_allowed(user.get('email')):
+        return jsonify({'ok': False, 'error': 'Could not send the email. Try again in a minute.'}), 502
     email_sent = send_verify_code(user)
     if not email_sent:
         return jsonify({'ok': False, 'error': 'Could not send the email. Try again in a minute.'}), 502
