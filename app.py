@@ -151,14 +151,19 @@ def _ratelimit_handler(e):
 
 # ---------------- db ----------------
 USE_PG = DATABASE_URL.startswith('postgres')
-_pg = None
+# One Postgres connection PER THREAD (2026-12-17 speed fix). Gunicorn now
+# runs threads, and a single connection shared across them would intermix
+# transactions — one request's commit/rollback would land on another's
+# work. threading.local keeps each thread's connection, dead-connection
+# reset and retry entirely its own, exactly as the old per-process one was.
+_pg_local = threading.local()
 if USE_PG:
     import psycopg2
     import psycopg2.extras
 
 def db():
     if USE_PG:
-        global _pg
+        _pg = getattr(_pg_local, 'conn', None)
         if _pg is None or _pg.closed:
             # Bound the wait: a suspended Neon can otherwise leave the
             # connect hanging for minutes, stalling the whole worker while
@@ -166,24 +171,26 @@ def db():
             # retry against an awake database.
             _pg = psycopg2.connect(DATABASE_URL, connect_timeout=10)
             _pg.autocommit = False
+            _pg_local.conn = _pg
         return _pg
     con = sqlite3.connect(os.path.join(os.path.dirname(__file__), 'sweetvtu.db'))
     con.row_factory = sqlite3.Row
     return con
 
 def _reset_pg():
-    """Drop the cached Postgres connection so the next db() call reconnects.
+    """Drop THIS THREAD's cached Postgres connection so its next db() call
+    reconnects. Other threads keep theirs.
 
     Neon's free compute suspends when idle and kills connections; a killed
-    connection still looks open until used, so without this a worker keeps
+    connection still looks open until used, so without this a thread keeps
     serving 500s on a dead connection until it is restarted."""
-    global _pg
+    _pg = getattr(_pg_local, 'conn', None)
     try:
         if _pg is not None:
             _pg.close()
     except Exception:
         pass
-    _pg = None
+    _pg_local.conn = None
 
 def q(sql, params=()):
     """SELECT helper -> list of dicts"""
@@ -1703,6 +1710,7 @@ def fund_verify():
 # ---------------- wallet funding (Monnify reserved virtual accounts) ----------------
 # Keys/base now come from runtime settings: S('MONNIFY_*'), monnify_base().
 _monnify = {'token': None, 'exp': 0}
+_monnify_lock = threading.Lock()  # token cache is shared across threads
 
 def monnify_configured():
     return bool(S('MONNIFY_API_KEY') and S('MONNIFY_SECRET_KEY') and S('MONNIFY_CONTRACT_CODE'))
@@ -1711,19 +1719,23 @@ def monnify_token():
     """OAuth token for Monnify, cached until near expiry."""
     if _monnify['token'] and _monnify['exp'] > time.time() + 60:
         return _monnify['token']
-    creds = base64.b64encode(f"{S('MONNIFY_API_KEY')}:{S('MONNIFY_SECRET_KEY')}".encode()).decode()
-    r = requests.post(f'{monnify_base()}/api/v1/auth/login',
-                      headers={'Authorization': f'Basic {creds}'}, timeout=20).json()
-    body = r.get('responseBody') or {}
-    tok = body.get('accessToken')
-    if not tok:
-        raise RuntimeError('Monnify auth failed: ' + str(r.get('responseMessage') or r))
-    _monnify['token'] = tok
-    try:
-        _monnify['exp'] = time.time() + int(body.get('expiresIn', 3600))
-    except Exception:
-        _monnify['exp'] = time.time() + 3500
-    return tok
+    with _monnify_lock:
+        # Re-check: another thread may have refreshed it while we waited.
+        if _monnify['token'] and _monnify['exp'] > time.time() + 60:
+            return _monnify['token']
+        creds = base64.b64encode(f"{S('MONNIFY_API_KEY')}:{S('MONNIFY_SECRET_KEY')}".encode()).decode()
+        r = requests.post(f'{monnify_base()}/api/v1/auth/login',
+                          headers={'Authorization': f'Basic {creds}'}, timeout=20).json()
+        body = r.get('responseBody') or {}
+        tok = body.get('accessToken')
+        if not tok:
+            raise RuntimeError('Monnify auth failed: ' + str(r.get('responseMessage') or r))
+        _monnify['token'] = tok
+        try:
+            _monnify['exp'] = time.time() + int(body.get('expiresIn', 3600))
+        except Exception:
+            _monnify['exp'] = time.time() + 3500
+        return tok
 
 @app.get('/api/monnify-status')
 @auth
