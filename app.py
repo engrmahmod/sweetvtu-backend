@@ -823,6 +823,48 @@ def send_email(to_email, subject, body):
     except Exception:
         return False
 
+_EMAIL_RETRY_DELAY = 5  # seconds between background send attempts
+
+def _email_configured():
+    return bool(S('BREVO_API_KEY') or (SMTP_USER and SMTP_APP_PASSWORD))
+
+def send_email_bg(to_email, subject, body, what='sign-in code'):
+    """Send an email on a daemon thread so the request that created the
+    code can answer at once (2026-12-17 sign-in speed fix). The admin
+    sign-in used to wait here — database wake plus up to 20s of email
+    service — while the phone just spun. Same pattern as the new-IP
+    login alert above. The thread touches the database only to log a
+    failure, and thread-local connections mean that can never be a
+    request thread's connection; it drops its own when it finishes.
+
+    Returns True when the send was queued, False when email isn't
+    configured at all — the caller can still warn honestly about that
+    case, which is the one the old synchronous flag really caught.
+    A queued send that later fails is retried once, then written to
+    the admin activity log; it is never reported as sent."""
+    if not _email_configured():
+        return False
+    def work():
+        try:
+            ok = False
+            for attempt in range(2):
+                try:
+                    ok = send_email(to_email, subject, body)
+                except Exception:
+                    ok = False
+                if ok:
+                    break
+                if attempt == 0:
+                    time.sleep(_EMAIL_RETRY_DELAY)
+            if not ok:
+                log_admin('email_failed',
+                          f'{what} email to {to_email} could not be sent')
+        finally:
+            if USE_PG:
+                _reset_pg()  # this thread's own connection, nobody else's
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
 def new_email_code(user_id, purpose='verify'):
     """Create a fresh 6-digit code (15-min expiry). Returns the plain code."""
     code = str(secrets.randbelow(900000) + 100000)
@@ -4419,11 +4461,18 @@ def admin_request_code():
     run("DELETE FROM admin_codes")
     run("INSERT INTO admin_codes(code_hash,expires_at,created) VALUES(?,?,?)",
         (chash, exp, now_iso()))
-    sent = send_email(to, 'Your Panther Data admin sign-in code',
+    # Answer as soon as the code is stored; the email goes out in the
+    # background. email_queued says exactly that — the page tells him
+    # to check his inbox instead of claiming the email already landed.
+    queued = send_email_bg(to, 'Your Panther Data admin sign-in code',
         f"Hello,\n\nYour Panther Data admin sign-in code is:\n\n{code}\n\n"
         f"Enter this code to open the admin area. It expires in 15 minutes.\n\n"
-        f"If you did not try to sign in, change the admin key immediately.\n\n— Panther Data")
-    return jsonify({'ok': True, 'email_sent': bool(sent)})
+        f"If you did not try to sign in, change the admin key immediately.\n\n— Panther Data",
+        what='admin sign-in code')
+    resp = {'ok': True, 'email_queued': bool(queued)}
+    if not queued:
+        resp['email_sent'] = False  # email not configured: say so plainly
+    return jsonify(resp)
 
 @app.post('/api/admin/verify-code')
 @admin_auth
@@ -4477,11 +4526,17 @@ def staff_request_code():
     run("DELETE FROM staff_codes WHERE email=?", (email,))
     run("INSERT INTO staff_codes(email,code_hash,expires_at,created) VALUES(?,?,?,?)",
         (email, chash, exp, now_iso()))
-    sent = send_email(email, 'Your Panther Data admin sign-in code',
+    # Same as the main admin: answer once the code is stored, email in
+    # the background, honest email_queued flag.
+    queued = send_email_bg(email, 'Your Panther Data admin sign-in code',
         f"Hello,\n\nYour Panther Data admin sign-in code is:\n\n{code}\n\n"
         f"Enter this code to open the admin area. It expires in 15 minutes.\n\n"
-        f"If you did not try to sign in, ignore this email.\n\n— Panther Data")
-    return jsonify({'ok': True, 'email_sent': bool(sent)})
+        f"If you did not try to sign in, ignore this email.\n\n— Panther Data",
+        what='staff sign-in code')
+    resp = {'ok': True, 'email_queued': bool(queued)}
+    if not queued:
+        resp['email_sent'] = False
+    return jsonify(resp)
 
 @app.post('/api/staff/verify-code')
 @limiter.limit('10 per minute')
