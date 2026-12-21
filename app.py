@@ -743,7 +743,8 @@ def auth(f):
             # app asks for its balance every few seconds, so this
             # check has to stay cheap.
             cols = "t.user_id, t.expires_at, t.last_seen" + (", t.client" if CLIENT_COL_READY else "")
-            rows = q(f"SELECT {cols}, u.id AS account_id, u.blocked "
+            rows = q(f"SELECT {cols}, u.id AS account_id, u.blocked, "
+                     "u.tx_pin_hash, u.pin_fails, u.pin_locked_until "
                      "FROM tokens t LEFT JOIN users u ON u.id = t.user_id "
                      "WHERE t.token=?", (stored,))
         else:
@@ -786,6 +787,7 @@ def auth(f):
             if not row.get('last_seen') or row['last_seen'] <= stale:
                 run("UPDATE tokens SET last_seen=? WHERE token=?", (now, stored))
         g.user_id = rows[0]['user_id']
+        g._auth_row = rows[0]  # PIN fields rode along; buys need no second DB trip
         return f(*a, **kw)
     return wrapper
 
@@ -1032,7 +1034,9 @@ def pin_required(f):
     @wraps(f)
     def wrapper(*a, **kw):
         d = request.get_json(force=True, silent=True) or {}
-        if NEW_COLS_READY:
+        if NEW_COLS_READY and getattr(g, '_auth_row', None) and 'tx_pin_hash' in g._auth_row:
+            rows = [g._auth_row]
+        elif NEW_COLS_READY:
             rows = q("SELECT tx_pin_hash, pin_fails, pin_locked_until FROM users WHERE id=?", (g.user_id,))
         else:
             # security migration pending: plain PIN check, no lockout
@@ -1052,7 +1056,10 @@ def pin_required(f):
             run("UPDATE users SET pin_fails=? WHERE id=?", (fails, g.user_id))
             left = PIN_MAX_FAILS - fails
             return jsonify({'ok': False, 'error': f'Wrong transaction PIN. {left} attempt(s) left.'}), 403
-        if NEW_COLS_READY:
+        if NEW_COLS_READY and rows and (rows[0].get('pin_fails') or rows[0].get('pin_locked_until')):
+            # Only write when there is something to clear. The old
+            # unconditional UPDATE cost every clean purchase a full
+            # database round trip (~0.4s against Neon from Oregon).
             run("UPDATE users SET pin_fails=0, pin_locked_until=NULL WHERE id=?", (g.user_id,))
         return f(*a, **kw)
     return wrapper
@@ -1211,29 +1218,61 @@ LEGITDATAWAY_DISCO_IDS = {'ikeja-electric': 1, 'eko-electric': 2, 'kano-electric
                           'kaduna-electric': 7, 'abuja-electric': 8, 'yola-electric': 9,
                           'benin-electric': 10}
 
+_LW_TOKEN = {'tok': None, 'at': 0, 'who': None}
+_LW_TOKEN_LOCK = threading.Lock()
+_http_local = threading.local()
+
+def _http():
+    """One requests.Session per thread, so provider calls reuse the
+    TLS connection instead of paying a fresh handshake every time."""
+    sess = getattr(_http_local, 'sess', None)
+    if sess is None:
+        sess = requests.Session()
+        _http_local.sess = sess
+    return sess
+
 def legitdataway_token():
-    """Mint an AccessToken. Returns (token, full_auth_response)."""
+    """AccessToken, cached for an hour. The docs say it never expires,
+    yet the old code minted a fresh one before EVERY vending call, so
+    every purchase paid two sequential provider round trips and the
+    customer watched a spinner for the first one. The cache is keyed
+    to the credentials (admin edits take effect at once) and dropped
+    on any 401/403, so the next call mints fresh. A buy itself is
+    never retried."""
+    who = hashlib.sha256(f"{S('LEGITDATAWAY_USERNAME')}:{S('LEGITDATAWAY_PASSWORD')}".encode()).hexdigest()
+    with _LW_TOKEN_LOCK:
+        if _LW_TOKEN['tok'] and _LW_TOKEN['who'] == who and time.time() - _LW_TOKEN['at'] < 3600:
+            return _LW_TOKEN['tok'], {}
     creds = base64.b64encode(f"{S('LEGITDATAWAY_USERNAME')}:{S('LEGITDATAWAY_PASSWORD')}".encode()).decode()
-    r = requests.post(LEGITDATAWAY_BASE + '/api/user',
+    r = _http().post(LEGITDATAWAY_BASE + '/api/user',
                       headers={'Authorization': f'Basic {creds}'}, timeout=30)
     j = r.json()
     tok = j.get('AccessToken')
     if not tok:
         raise RuntimeError('LegitDataWay auth failed: ' + str(j.get('status') or j)[:200])
+    with _LW_TOKEN_LOCK:
+        _LW_TOKEN.update(tok=tok, at=time.time(), who=who)
     return tok, j
+
+def _lw_drop_token(r):
+    if r.status_code in (401, 403):
+        with _LW_TOKEN_LOCK:
+            _LW_TOKEN.update(tok=None, at=0, who=None)
 
 def legitdataway_post(path, payload):
     tok, _ = legitdataway_token()
-    r = requests.post(LEGITDATAWAY_BASE + '/api' + path, json=payload,
+    r = _http().post(LEGITDATAWAY_BASE + '/api' + path, json=payload,
                       headers={'Authorization': f'Token {tok}', 'Content-Type': 'application/json'},
                       timeout=45)
+    _lw_drop_token(r)
     return _provider_json(r, 'LegitDataWay')
 
 def legitdataway_get(path, params=None):
     tok, _ = legitdataway_token()
-    r = requests.get(LEGITDATAWAY_BASE + '/api' + path, params=params,
+    r = _http().get(LEGITDATAWAY_BASE + '/api' + path, params=params,
                      headers={'Authorization': f'Token {tok}', 'Content-Type': 'application/json'},
                      timeout=30)
+    _lw_drop_token(r)
     return _provider_json(r, 'LegitDataWay')
 
 def lw_phone(phone):
@@ -1277,6 +1316,47 @@ def sell_price(variation_code, cost):
         return float(rows[0]['sell_price'])
     margin = float((q("SELECT v FROM settings WHERE k='margin'") or [{'v': '0'}])[0]['v'])
     return round(float(cost) * (1 + margin / 100), 2)
+ 
+
+def _margin_pct():
+    return float((q("SELECT v FROM settings WHERE k='margin'") or [{'v': '0'}])[0]['v'])
+
+def _price_from(sell, cost, margin=None):
+    if sell is not None:
+        return float(sell)
+    if margin is None:
+        margin = _margin_pct()
+    return round(float(cost) * (1 + margin / 100), 2)
+
+def _plans_json(rows):
+    """Plan list from ONE query. Rows must carry plan_id/name/cost/sell.
+
+    The old list called *_sell_price() per plan, and each call was its
+    own Neon query (~0.43s measured from Render Oregon on 2026-12-21).
+    MTN's list took about 17 seconds, Airtel's about 14, and on a
+    single worker Mahmod's airtime purchase sat in the queue behind
+    four of those lists for over a minute while the buy itself needed
+    about six seconds. The margin is read at most once, and only when
+    some plan actually lacks an admin sell price."""
+    margin = None
+    if any(r.get('sell') is None for r in rows):
+        margin = _margin_pct()
+    return [{'variation_code': r['plan_id'], 'name': r['name'],
+             'cost': float(r['cost'] or 0),
+             'price': _price_from(r.get('sell'), float(r['cost'] or 0), margin)}
+            for r in rows]
+
+def _vt_plans_json(varis):
+    sells = {r['variation_code']: r['sell_price']
+             for r in q("SELECT variation_code, sell_price FROM plan_prices")}
+    margin = None
+    if any(sells.get(v.get('variation_code')) is None for v in varis):
+        margin = _margin_pct()
+    return [{'variation_code': v.get('variation_code'), 'name': v.get('name'),
+             'cost': float(v.get('variation_amount') or 0),
+             'price': _price_from(sells.get(v.get('variation_code')),
+                                  float(v.get('variation_amount') or 0), margin)}
+            for v in varis]
 
 def _debit_wallet(user_id, amount, desc, tx_type, service, cost_price=None):
     """Insert a pending 'out' transaction and debit the wallet atomically.
@@ -1435,6 +1515,7 @@ def debit_and_buy_legitdataway(user_id, amount, desc, tx_type, service, endpoint
         return False, err
     rid = request_id()
     lw_payload = dict(lw_payload); lw_payload['request-id'] = rid
+    _t0 = time.time()
     try:
         resp = legitdataway_post(endpoint, lw_payload)
         replied = True
@@ -1444,6 +1525,7 @@ def debit_and_buy_legitdataway(user_id, amount, desc, tx_type, service, endpoint
     status = (resp.get('status') or '').lower()
     provider_ref = resp.get('request-id') or resp.get('request_id') or rid
     token = resp.get('token') or ''
+    print(f"[buy-timing] type={tx_type} provider={time.time()-_t0:.2f}s status={status or 'no-reply'}", flush=True)
     if not replied or status == 'pending':
         # No reply, or provider says pending: keep the debit, keep pending.
         run("UPDATE transactions SET provider_ref=?, meta=? WHERE reference=?",
@@ -2757,43 +2839,30 @@ def data_plans():
     if provider() == 'fatizara':
         # Same response shape as VTpass (variation_code = Fatizara plan id),
         # so the existing frontend works unchanged after the provider switch.
-        rows = q("SELECT plan_id, name, cost FROM fatizara_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM fatizara_plans "
                  "WHERE service='data' AND network=? ORDER BY cost", (net,))
-        plans = [{'variation_code': r['plan_id'], 'name': r['name'],
-                  'cost': float(r['cost'] or 0),
-                  'price': fz_sell_price(r['plan_id'], float(r['cost'] or 0))} for r in rows]
+        plans = _plans_json(rows)
         return jsonify({'ok': True, 'plans': plans})
     if provider() == 'bilal':
         # Same shape again (variation_code = Bilal plan id).
-        rows = q("SELECT plan_id, name, cost FROM bilal_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM bilal_plans "
                  "WHERE service='data' AND network=? ORDER BY cost", (net,))
-        plans = [{'variation_code': r['plan_id'], 'name': r['name'],
-                  'cost': float(r['cost'] or 0),
-                  'price': bl_sell_price(r['plan_id'], float(r['cost'] or 0))} for r in rows]
+        plans = _plans_json(rows)
         return jsonify({'ok': True, 'plans': plans})
     if provider() == 'legitdataway':
         # Same shape again (variation_code = LegitDataWay plan id), so the
         # existing frontend works unchanged after the provider switch.
         # Plans switched off in the admin panel are hidden from the shop.
         if LW_HIDDEN_READY:
-            rows = q("SELECT plan_id, name, cost FROM legitdataway_plans "
+            rows = q("SELECT plan_id, name, cost, sell FROM legitdataway_plans "
                      "WHERE service='data' AND network=? AND (hidden IS NULL OR hidden=0) ORDER BY cost", (net,))
         else:
-            rows = q("SELECT plan_id, name, cost FROM legitdataway_plans "
+            rows = q("SELECT plan_id, name, cost, sell FROM legitdataway_plans "
                      "WHERE service='data' AND network=? ORDER BY cost", (net,))
-        plans = [{'variation_code': r['plan_id'], 'name': r['name'],
-                  'cost': float(r['cost'] or 0),
-                  'price': lw_sell_price(r['plan_id'], float(r['cost'] or 0))} for r in rows]
+        plans = _plans_json(rows)
         return jsonify({'ok': True, 'plans': plans})
     svc = DATA_SVC.get(net, 'mtn-data')
-    varis = vt_variations(svc)
-    plans = []
-    for v in varis:
-        code = v.get('variation_code')
-        cost = float(v.get('variation_amount') or 0)
-        plans.append({'variation_code': code, 'name': v.get('name'),
-                      'cost': cost, 'price': sell_price(code, cost)})
-    return jsonify({'ok': True, 'plans': plans})
+    return jsonify({'ok': True, 'plans': _vt_plans_json(vt_variations(svc))})
 
 @app.post('/api/buy/data')
 @limiter.limit('20 per minute')
@@ -2809,13 +2878,13 @@ def buy_data():
     if provider() == 'fatizara':
         if not fatizara_configured():
             return jsonify({'ok': False, 'error': 'Fatizara is not set up yet.'}), 503
-        rows = q("SELECT plan_id, name, cost FROM fatizara_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM fatizara_plans "
                  "WHERE plan_id=? AND service='data' AND network=?", (code, net))
         if not rows:
             return jsonify({'ok': False, 'error': 'This plan is no longer available. Refresh plans.'}), 400
         p = rows[0]
         cost = float(p['cost'] or 0)
-        price = fz_sell_price(code, cost)
+        price = _price_from(p.get('sell'), cost)
         ok, info = debit_and_buy_fatizara(
             g.user_id, price, f"{p['name']} → {phone}", 'data', net, '/data',
             {'network': FATIZARA_NETWORKS.get(net, 1), 'phone': phone,
@@ -2825,13 +2894,13 @@ def buy_data():
     if provider() == 'bilal':
         if not bilal_configured():
             return jsonify({'ok': False, 'error': 'Bilal is not set up yet.'}), 503
-        rows = q("SELECT plan_id, name, cost FROM bilal_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM bilal_plans "
                  "WHERE plan_id=? AND service='data' AND network=?", (code, net))
         if not rows:
             return jsonify({'ok': False, 'error': 'This plan is no longer available. Refresh plans.'}), 400
         p = rows[0]
         cost = float(p['cost'] or 0)
-        price = bl_sell_price(code, cost)
+        price = _price_from(p.get('sell'), cost)
         ok, info = debit_and_buy_bilal(
             g.user_id, price, f"{p['name']} → {phone}", 'data', net, '/data',
             {'network': BILAL_NETWORKS.get(net, 1), 'phone': bl_phone(phone),
@@ -2841,13 +2910,13 @@ def buy_data():
     if provider() == 'legitdataway':
         if not legitdataway_configured():
             return jsonify({'ok': False, 'error': 'LegitDataWay is not set up yet.'}), 503
-        rows = q("SELECT plan_id, name, cost FROM legitdataway_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM legitdataway_plans "
                  "WHERE plan_id=? AND service='data' AND network=?", (code, net))
         if not rows:
             return jsonify({'ok': False, 'error': 'This plan is no longer available. Refresh plans.'}), 400
         p = rows[0]
         cost = float(p['cost'] or 0)
-        price = lw_sell_price(code, cost)
+        price = _price_from(p.get('sell'), cost)
         ok, info = debit_and_buy_legitdataway(
             g.user_id, price, f"{p['name']} → {phone}", 'data', net, '/data',
             {'network': LEGITDATAWAY_NETWORKS.get(net, 1), 'phone': phone,
@@ -2872,33 +2941,22 @@ def buy_data():
 def cable_plans():
     prov = (request.args.get('provider') or 'dstv').lower()
     if provider() == 'fatizara':
-        rows = q("SELECT plan_id, name, cost FROM fatizara_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM fatizara_plans "
                  "WHERE service='cable' AND network=? ORDER BY cost", (prov,))
-        plans = [{'variation_code': r['plan_id'], 'name': r['name'],
-                  'cost': float(r['cost'] or 0),
-                  'price': fz_sell_price(r['plan_id'], float(r['cost'] or 0))} for r in rows]
+        plans = _plans_json(rows)
         return jsonify({'ok': True, 'plans': plans})
     if provider() == 'bilal':
-        rows = q("SELECT plan_id, name, cost FROM bilal_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM bilal_plans "
                  "WHERE service='cable' AND network=? ORDER BY cost", (prov,))
-        plans = [{'variation_code': r['plan_id'], 'name': r['name'],
-                  'cost': float(r['cost'] or 0),
-                  'price': bl_sell_price(r['plan_id'], float(r['cost'] or 0))} for r in rows]
+        plans = _plans_json(rows)
         return jsonify({'ok': True, 'plans': plans})
     if provider() == 'legitdataway':
-        rows = q("SELECT plan_id, name, cost FROM legitdataway_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM legitdataway_plans "
                  "WHERE service='cable' AND network=? ORDER BY cost", (prov,))
-        plans = [{'variation_code': r['plan_id'], 'name': r['name'],
-                  'cost': float(r['cost'] or 0),
-                  'price': lw_sell_price(r['plan_id'], float(r['cost'] or 0))} for r in rows]
+        plans = _plans_json(rows)
         return jsonify({'ok': True, 'plans': plans})
     svc = CABLE_SVC.get(prov, 'dstv')
-    varis = vt_variations(svc)
-    plans = [{'variation_code': v.get('variation_code'), 'name': v.get('name'),
-              'cost': float(v.get('variation_amount') or 0),
-              'price': sell_price(v.get('variation_code'), float(v.get('variation_amount') or 0))}
-             for v in varis]
-    return jsonify({'ok': True, 'plans': plans})
+    return jsonify({'ok': True, 'plans': _vt_plans_json(vt_variations(svc))})
 
 @app.post('/api/verify')
 @limiter.limit('20 per minute')
@@ -3012,13 +3070,13 @@ def buy_cable():
     if provider() == 'fatizara':
         if not fatizara_configured():
             return jsonify({'ok': False, 'error': 'Fatizara is not set up yet.'}), 503
-        rows = q("SELECT plan_id, name, cost FROM fatizara_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM fatizara_plans "
                  "WHERE plan_id=? AND service='cable' AND network=?", (code, prov))
         if not rows:
             return jsonify({'ok': False, 'error': 'This package is no longer available.'}), 400
         p = rows[0]
         cost = float(p['cost'] or 0)
-        price = fz_sell_price(code, cost)
+        price = _price_from(p.get('sell'), cost)
         # Seeded cable ids carry a 'c:' prefix (to avoid colliding with data
         # plan ids); Fatizara itself wants the plain numeric plan id.
         raw_plan = code[2:] if code.startswith('c:') else code
@@ -3032,13 +3090,13 @@ def buy_cable():
     if provider() == 'bilal':
         if not bilal_configured():
             return jsonify({'ok': False, 'error': 'Bilal is not set up yet.'}), 503
-        rows = q("SELECT plan_id, name, cost FROM bilal_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM bilal_plans "
                  "WHERE plan_id=? AND service='cable' AND network=?", (code, prov))
         if not rows:
             return jsonify({'ok': False, 'error': 'This package is no longer available.'}), 400
         p = rows[0]
         cost = float(p['cost'] or 0)
-        price = bl_sell_price(code, cost)
+        price = _price_from(p.get('sell'), cost)
         # Seeded cable ids carry a 'c:' prefix (same collision guard as
         # Fatizara); Bilal itself wants the plain numeric plan id.
         raw_plan = code[2:] if code.startswith('c:') else code
@@ -3053,13 +3111,13 @@ def buy_cable():
     if provider() == 'legitdataway':
         if not legitdataway_configured():
             return jsonify({'ok': False, 'error': 'LegitDataWay is not set up yet.'}), 503
-        rows = q("SELECT plan_id, name, cost FROM legitdataway_plans "
+        rows = q("SELECT plan_id, name, cost, sell FROM legitdataway_plans "
                  "WHERE plan_id=? AND service='cable' AND network=?", (code, prov))
         if not rows:
             return jsonify({'ok': False, 'error': 'This package is no longer available.'}), 400
         p = rows[0]
         cost = float(p['cost'] or 0)
-        price = lw_sell_price(code, cost)
+        price = _price_from(p.get('sell'), cost)
         # Seeded cable ids carry a 'c:' prefix (same collision guard as
         # Bilal); LegitDataWay itself wants the plain numeric plan id.
         # NOTE: whether /api/cable accepts the numeric id or a slug is
@@ -3324,7 +3382,7 @@ def fatizara_cost_check():
     out = []
     for r in q("SELECT plan_id, service, network, name, cost, sell FROM fatizara_plans"):
         cost = float(r['cost'] or 0)
-        sell = fz_sell_price(r['plan_id'], cost)
+        sell = _price_from(r.get('sell'), cost)
         if sell < cost:
             out.append({'plan': r['name'], 'code': r['plan_id'], 'service': r['service'],
                         'cost': cost, 'sell': sell, 'loss': round(cost - sell, 2)})
@@ -3558,7 +3616,7 @@ def bilal_cost_check():
     out = []
     for r in q("SELECT plan_id, service, network, name, cost, sell FROM bilal_plans"):
         cost = float(r['cost'] or 0)
-        sell = bl_sell_price(r['plan_id'], cost)
+        sell = _price_from(r.get('sell'), cost)
         if sell < cost:
             out.append({'plan': r['name'], 'code': r['plan_id'], 'service': r['service'],
                         'cost': cost, 'sell': sell, 'loss': round(cost - sell, 2)})
@@ -3909,7 +3967,7 @@ def legitdataway_cost_check():
     out = []
     for r in q("SELECT plan_id, service, network, name, cost, sell FROM legitdataway_plans"):
         cost = float(r['cost'] or 0)
-        sell = lw_sell_price(r['plan_id'], cost)
+        sell = _price_from(r.get('sell'), cost)
         if sell < cost:
             out.append({'plan': r['name'], 'code': r['plan_id'], 'service': r['service'],
                         'cost': cost, 'sell': sell, 'loss': round(cost - sell, 2)})
