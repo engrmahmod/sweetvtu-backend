@@ -1682,6 +1682,47 @@ def change_pin():
     run("UPDATE users SET tx_pin_hash=? WHERE id=?", (generate_password_hash(new), g.user_id))
     return jsonify({'ok': True})
 
+@app.post('/api/change-password')
+@limiter.limit('10 per minute')
+@auth
+def change_password():
+    """Change the password from inside a signed-in session (the app's
+    Security settings, 2026-12-21; there was no such endpoint before,
+    only the email reset). The current password is required, because
+    a long-lived phone session on its own should never be enough to
+    take the account over. Every OTHER session dies at once; the
+    session making the change stays, so the customer is not thrown
+    out of the phone in their hand. The email reset remains the
+    stricter route and still kills every session, including this one.
+    """
+    d = request.get_json(force=True, silent=True) or {}
+    current = d.get('current_password') or d.get('old_password') or ''
+    new = d.get('new_password') or ''
+    if _too_many_attempts(('change-password', g.user_id)):
+        return _attempts_refused()
+    rows = q("SELECT pass_hash, email, name FROM users WHERE id=?", (g.user_id,))
+    if not rows or not rows[0]['pass_hash'] or not check_password_hash(rows[0]['pass_hash'], current):
+        _record_attempt_fail(('change-password', g.user_id))
+        return jsonify({'ok': False, 'error': 'Your current password is wrong.'}), 403
+    _clear_attempts(('change-password', g.user_id))
+    if len(new) < 8:
+        return jsonify({'ok': False, 'error': 'Password must be at least 8 characters.'}), 400
+    if new == current:
+        return jsonify({'ok': False, 'error': 'Choose a password you have not just used.'}), 400
+    run("UPDATE users SET pass_hash=? WHERE id=?", (generate_password_hash(new), g.user_id))
+    tok = (request.headers.get('Authorization') or '').replace('Bearer ', '').strip()
+    run("DELETE FROM tokens WHERE user_id=? AND token<>?", (g.user_id, _token_hash(tok)))
+    _clear_attempts(('login', g.user_id))
+    if rows[0].get('email'):
+        send_email_bg(rows[0]['email'], 'Your Panther Data password was changed',
+            f"Hello {rows[0].get('name') or 'there'},\n\n"
+            f"Your Panther Data password was changed on {now_iso()}. "
+            f"Every other device has been signed out.\n\n"
+            f"If this was not you, reset your password from the sign-in "
+            f"screen at once and contact Panther Data support.\n\n— Panther Data",
+            what='password change')
+    return jsonify({'ok': True, 'other_sessions_signed_out': True})
+
 @app.post('/api/login')
 @limiter.limit('10 per minute')
 def login():
