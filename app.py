@@ -272,6 +272,11 @@ def run(sql, params=()):
 # Render deploys time out). NEW_COLS_READY gates the new session/PIN logic;
 # a background thread retries until the columns exist.
 NEW_COLS_READY = False
+# CLIENT_COL_READY gates the app/web session split (tokens.client,
+# 2026-12-21) on its own, so a delayed ALTER for that one column can
+# never switch the older expiry/PIN/block checks back off. Until it
+# lands, every new session simply gets the short web policy.
+CLIENT_COL_READY = False
 # COST_COL_READY gates profit tracking: True once the transactions table
 # has a cost_price column, so buys keep working on any worker where the
 # ALTER has not landed yet (cost is then simply not recorded).
@@ -288,14 +293,14 @@ _SECURITY_COLS = (
 def _try_security_migration():
     """Try to add the security columns. Never blocks: uses a short lock
     timeout and never raises. Returns True if the columns are present."""
-    global NEW_COLS_READY
+    global NEW_COLS_READY, CLIENT_COL_READY
     try:
         if USE_PG:
             try:
                 run("SET lock_timeout = '8s'")
             except Exception:
                 pass
-        for col, tbl in _SECURITY_COLS:
+        for col, tbl in _SECURITY_COLS + (("client TEXT", "tokens"),):
             try:
                 run(f"ALTER TABLE {tbl} ADD COLUMN {col}")
             except Exception:
@@ -309,7 +314,7 @@ def _try_security_migration():
         try:
             if USE_PG:
                 rows = q("SELECT table_name, column_name FROM information_schema.columns "
-                         "WHERE (table_name='tokens' AND column_name IN ('expires_at','last_seen')) "
+                         "WHERE (table_name='tokens' AND column_name IN ('expires_at','last_seen','client')) "
                          "OR (table_name='users' AND column_name IN ('pin_fails','pin_locked_until','last_login_ip','login_2fa','blocked'))")
                 found = {(r['table_name'], r['column_name']) for r in rows}
                 need = {('tokens','expires_at'), ('tokens','last_seen'),
@@ -324,7 +329,9 @@ def _try_security_migration():
                         ('users','login_2fa'), ('users','blocked')}
             if need.issubset(found):
                 NEW_COLS_READY = True
-                return True
+            if ('tokens', 'client') in found:
+                CLIENT_COL_READY = True
+            return NEW_COLS_READY and CLIENT_COL_READY
         except Exception:
             pass
     except Exception:
@@ -337,7 +344,7 @@ def _start_migration_retry_thread():
     def loop():
         for _ in range(60):
             time.sleep(60)
-            if NEW_COLS_READY:
+            if NEW_COLS_READY and CLIENT_COL_READY:
                 break
             try:
                 if _try_security_migration():
@@ -590,21 +597,132 @@ def now_iso():
     return datetime.now(LAGOS).isoformat(timespec='seconds')
 
 # ---------------- session security ----------------
-SESSION_ABS_DAYS = 30      # absolute max session lifetime
-SESSION_IDLE_SECS = 180    # inactivity logout (3 minutes)
+# Admin sessions only: a remembered admin sign-in lasts 30 days. The
+# customer policies below are deliberately separate, so lengthening a
+# customer's app session can never lengthen the admin's by accident.
+SESSION_ABS_DAYS = 30
 PIN_MAX_FAILS = 5          # wrong PIN attempts before lockout
 PIN_LOCK_SECS = 900        # PIN lockout duration (15 minutes)
 
+# Customer sessions (2026-12-21, Mahmod's sign-in upgrade). The old
+# rule deleted every session after 3 quiet minutes, so customers
+# retyped their password on almost every open. The password is now
+# the rare event and the phone guards the door instead:
+#
+#   app  The Android app, which asks for an app PIN or fingerprint
+#        before it shows the account, and which alone sends
+#        "X-Panther-Client: app". 60 quiet days (a monthly data
+#        buyer who returns a little late is still signed in), 180
+#        days at the very most, so the password comes back about
+#        twice a year however active the customer is. Older app
+#        versions do not send the header, so a long session only
+#        ever lands on a phone that actually has the PIN lock.
+#   web  pantherdata.com.ng and anything unidentified. Browsers get
+#        borrowed and shared, and there is no PIN lock in front of
+#        the page, so the server stays strict: 30 quiet minutes,
+#        24 hours at most. That still fixes the old bug where
+#        scrolling cached plans for 3 minutes signed a customer
+#        out mid-purchase. The page's own 3-minute timer is
+#        untouched by this change.
+#
+# Neither policy is what protects the money: every purchase still
+# needs the 4-digit transaction PIN, with its own lockout. The app
+# PIN itself is local to the phone and is never sent here.
+#
+# "refresh" is how stale last_seen may get before a request rewrites
+# it. The app polls the balance every few seconds while it is open,
+# and writing on every poll kept the database busy for nothing; an
+# app session now writes its activity stamp at most once a day.
+CUSTOMER_SESSIONS = {
+    'app': {'idle': timedelta(days=60), 'absolute': timedelta(days=180),
+            'refresh': timedelta(days=1)},
+    'web': {'idle': timedelta(minutes=30), 'absolute': timedelta(hours=24),
+            'refresh': timedelta(minutes=5)},
+}
+
+def _session_client():
+    """Which policy this sign-in gets. Only the PIN-locked app claims
+    'app'; everything else, identified or not, gets the web policy.
+    The claim is a usability choice, not a security boundary — the
+    caller still had to pass the password (and any email code)."""
+    try:
+        if (request.headers.get('X-Panther-Client') or '').strip().lower() == 'app':
+            return 'app'
+    except Exception:
+        pass
+    return 'web'
+
+def _token_hash(tok):
+    """Customer tokens are stored hashed, never in plain text, so a
+    leaked database or backup hands nobody a working session. The
+    token itself is 192 bits of randomness, so a plain SHA-256 is
+    the right tool here (there is no guessable secret to slow down).
+    Rows written before 2026-12-21 hold plain text and simply stop
+    matching: those sessions were deleted after 3 quiet minutes
+    anyway, so in practice everyone signs in once, as they already
+    did on every open."""
+    return hashlib.sha256((tok or '').encode()).hexdigest()
+
+# ---- per-account attempt limits ----
+# Flask-Limiter caps requests per IP (10/minute on sign-in), but the
+# IP comes from X-Forwarded-For, which a caller can vary, and mobile
+# networks put many real customers behind one address anyway. The
+# account is the thing being guessed at, so failed passwords and
+# failed email codes are also counted per account: 10 failures in 15
+# minutes and that door rests for the remainder of the window. A
+# success clears the count. In memory on purpose — one gunicorn
+# worker serves this backend, and a restart clearing the slate is a
+# far smaller risk than a database write on every guess.
+_ATTEMPTS = {}
+_ATTEMPTS_LOCK = threading.Lock()
+ATTEMPT_LIMIT = 10
+ATTEMPT_WINDOW = 900       # seconds
+
+def _pruned_attempts(key, now):
+    fresh = [t for t in _ATTEMPTS.get(key, []) if now - t < ATTEMPT_WINDOW]
+    if fresh:
+        _ATTEMPTS[key] = fresh
+    else:
+        _ATTEMPTS.pop(key, None)
+    return fresh
+
+def _too_many_attempts(key, limit=ATTEMPT_LIMIT):
+    with _ATTEMPTS_LOCK:
+        return len(_pruned_attempts(key, time.time())) >= limit
+
+def _record_attempt_fail(key):
+    with _ATTEMPTS_LOCK:
+        now = time.time()
+        if len(_ATTEMPTS) > 5000:
+            for k in list(_ATTEMPTS):
+                _pruned_attempts(k, now)
+        _ATTEMPTS[key] = _pruned_attempts(key, now) + [now]
+
+def _clear_attempts(key):
+    with _ATTEMPTS_LOCK:
+        _ATTEMPTS.pop(key, None)
+
+def _attempts_refused():
+    return jsonify({'ok': False,
+                    'error': 'Too many attempts. Wait 15 minutes and try again.'}), 429
+
 def new_session_token(uid):
-    """Create a login token with absolute expiry and activity tracking."""
+    """Create a customer login token under the caller's policy (app or
+    web), storing only its hash."""
     tok = secrets.token_hex(24)
+    stored = _token_hash(tok)
     now = now_iso()
     if NEW_COLS_READY:
-        exp = (datetime.now(LAGOS) + timedelta(days=SESSION_ABS_DAYS)).isoformat(timespec='seconds')
-        run("INSERT INTO tokens(token,user_id,created,expires_at,last_seen) VALUES(?,?,?,?,?)",
-            (tok, uid, now, exp, now))
+        client = _session_client() if CLIENT_COL_READY else 'web'
+        exp = (datetime.now(LAGOS) + CUSTOMER_SESSIONS[client]['absolute']).isoformat(timespec='seconds')
+        if CLIENT_COL_READY:
+            run("INSERT INTO tokens(token,user_id,created,expires_at,last_seen,client) VALUES(?,?,?,?,?,?)",
+                (stored, uid, now, exp, now, client))
+        else:
+            run("INSERT INTO tokens(token,user_id,created,expires_at,last_seen) VALUES(?,?,?,?,?)",
+                (stored, uid, now, exp, now))
     else:
-        run("INSERT INTO tokens(token,user_id,created) VALUES(?,?,?)", (tok, uid, now))
+        run("INSERT INTO tokens(token,user_id,created) VALUES(?,?,?)", (stored, uid, now))
     return tok
 
 load_settings()
@@ -619,30 +737,54 @@ def auth(f):
         tok = (request.headers.get('Authorization') or '').replace('Bearer ', '').strip()
         if not tok:
             return jsonify({'ok': False, 'error': 'Not signed in.'}), 401
+        stored = _token_hash(tok)
         if NEW_COLS_READY:
-            rows = q("SELECT user_id, expires_at, last_seen FROM tokens WHERE token=?", (tok,))
+            # One read for the session and the account behind it: the
+            # app asks for its balance every few seconds, so this
+            # check has to stay cheap.
+            cols = "t.user_id, t.expires_at, t.last_seen" + (", t.client" if CLIENT_COL_READY else "")
+            rows = q(f"SELECT {cols}, u.id AS account_id, u.blocked "
+                     "FROM tokens t LEFT JOIN users u ON u.id = t.user_id "
+                     "WHERE t.token=?", (stored,))
         else:
             # security migration pending: fall back to plain token check
-            rows = q("SELECT user_id FROM tokens WHERE token=?", (tok,))
+            rows = q("SELECT user_id FROM tokens WHERE token=?", (stored,))
         if not rows:
             return jsonify({'ok': False, 'error': 'Session expired. Sign in again.'}), 401
         if NEW_COLS_READY:
-            now = now_iso()
-            # absolute session lifetime (30 days)
-            if rows[0].get('expires_at') and rows[0]['expires_at'] < now:
-                run("DELETE FROM tokens WHERE token=?", (tok,))
-                return jsonify({'ok': False, 'error': 'Session expired. Sign in again.'}), 401
-            # inactivity logout (3 minutes)
-            cutoff = (datetime.now(LAGOS) - timedelta(seconds=SESSION_IDLE_SECS)).isoformat(timespec='seconds')
-            if rows[0].get('last_seen') and rows[0]['last_seen'] < cutoff:
-                run("DELETE FROM tokens WHERE token=?", (tok,))
-                return jsonify({'ok': False, 'error': 'Signed out after 3 minutes of inactivity.'}), 401
-            run("UPDATE tokens SET last_seen=? WHERE token=?", (now, tok))
-            # Blocked user: kill this session at once, so buys and funding stop too.
-            _b = q("SELECT blocked FROM users WHERE id=?", (rows[0]['user_id'],))
-            if _b and _b[0].get('blocked'):
-                run("DELETE FROM tokens WHERE token=?", (tok,))
+            row = rows[0]
+            expired = (jsonify({'ok': False, 'error': 'Session expired. Sign in again.'}), 401)
+            # A deleted account must never keep a living token, and a
+            # blocked one loses this session at once, so buys and
+            # funding stop too. (Admin block and delete already remove
+            # every token; this catches any row that outlived them.)
+            if not row.get('account_id'):
+                run("DELETE FROM tokens WHERE token=?", (stored,))
+                return expired
+            if row.get('blocked'):
+                run("DELETE FROM tokens WHERE token=?", (stored,))
                 return jsonify({'ok': False, 'error': 'This account has been blocked. Contact Panther Data support.'}), 401
+            policy = CUSTOMER_SESSIONS.get(row.get('client') or 'web', CUSTOMER_SESSIONS['web'])
+            moment = datetime.now(LAGOS)
+            now = moment.isoformat(timespec='seconds')
+            # Absolute lifetime. A session with no expiry at all was
+            # issued in the moments before the security columns
+            # landed; it does not get to live forever.
+            if not row.get('expires_at') or row['expires_at'] < now:
+                run("DELETE FROM tokens WHERE token=?", (stored,))
+                return expired
+            # Quiet for too long for this policy (60 days in the app,
+            # 30 minutes on the web).
+            cutoff = (moment - policy['idle']).isoformat(timespec='seconds')
+            if row.get('last_seen') and row['last_seen'] < cutoff:
+                run("DELETE FROM tokens WHERE token=?", (stored,))
+                return expired
+            # Refresh the activity stamp only once it is properly
+            # stale — at most daily for the app, so balance polling
+            # stays a pure read and the database can sleep.
+            stale = (moment - policy['refresh']).isoformat(timespec='seconds')
+            if not row.get('last_seen') or row['last_seen'] <= stale:
+                run("UPDATE tokens SET last_seen=? WHERE token=?", (now, stored))
         g.user_id = rows[0]['user_id']
         return f(*a, **kw)
     return wrapper
@@ -673,8 +815,9 @@ def admin_email():
         return os.environ.get('ADMIN_EMAIL', '') or SMTP_USER
 
 def new_admin_session(remember):
-    """Issue a session token after key + code. Remembered sessions last
-    30 days like customer sessions; otherwise 12 hours."""
+    """Issue a session token after key + code. Remembered admin sessions
+    last 30 days; otherwise 12 hours. Customer policies are separate
+    (CUSTOMER_SESSIONS) and do not reach the admin."""
     tok = secrets.token_hex(32)
     exp = (datetime.now(LAGOS) + (timedelta(days=SESSION_ABS_DAYS) if remember
            else timedelta(hours=12))).isoformat(timespec='seconds')
@@ -1464,12 +1607,26 @@ def verify_email():
     if not user:
         return jsonify({'ok': False, 'error': 'Account not found. Sign up again.'}), 404
     if user.get('email_verified'):
-        tok = new_session_token(uid)
-        return jsonify({'ok': True, 'token': tok, 'user': user})
+        # Never issue a session here. Until 2026-12-21 this branch
+        # handed a working token to anyone who posted a verified
+        # account's numeric id, with no code and no password. An
+        # already-verified customer signs in normally; both clients
+        # show this error, and already_verified lets the app route
+        # straight to sign-in.
+        return jsonify({'ok': False, 'already_verified': True,
+                        'error': 'This email is already verified. Sign in instead.'}), 400
+    if NEW_COLS_READY:
+        _b = q("SELECT blocked FROM users WHERE id=?", (uid,))
+        if _b and _b[0].get('blocked'):
+            return jsonify({'ok': False, 'error': 'This account has been blocked. Contact Panther Data support.'}), 403
+    if _too_many_attempts(('verify', uid)):
+        return _attempts_refused()
     rows = q("SELECT * FROM email_codes WHERE user_id=? AND purpose='verify'", (uid,))
     chash = hashlib.sha256(code.encode()).hexdigest()
     if not rows or rows[0]['code_hash'] != chash:
+        _record_attempt_fail(('verify', uid))
         return jsonify({'ok': False, 'error': 'Wrong code. Check the email and try again.'}), 400
+    _clear_attempts(('verify', uid))
     if rows[0]['expires_at'] < now_iso():
         return jsonify({'ok': False, 'error': 'Code expired. Tap resend for a new one.'}), 400
     run("UPDATE users SET email_verified=1 WHERE id=?", (uid,))
@@ -1509,9 +1666,17 @@ def change_pin():
     d = request.get_json(force=True)
     old = str(d.get('old_pin') or '').strip()
     new = str(d.get('new_pin') or '').strip()
+    # The old PIN is only four digits, and this endpoint used to check
+    # it with no lockout at all — a stolen long-lived session could
+    # simply keep guessing here and walk around the purchase PIN
+    # lockout. Same budget as a purchase: five failures, then it rests.
+    if _too_many_attempts(('change-pin', g.user_id), limit=PIN_MAX_FAILS):
+        return _attempts_refused()
     rows = q("SELECT tx_pin_hash FROM users WHERE id=?", (g.user_id,))
     if not rows or not rows[0]['tx_pin_hash'] or not check_password_hash(rows[0]['tx_pin_hash'], old):
+        _record_attempt_fail(('change-pin', g.user_id))
         return jsonify({'ok': False, 'error': 'Old PIN is wrong.'}), 403
+    _clear_attempts(('change-pin', g.user_id))
     if not re.match(r'^\d{4}$', new):
         return jsonify({'ok': False, 'error': 'New PIN must be 4 digits.'}), 400
     run("UPDATE users SET tx_pin_hash=? WHERE id=?", (generate_password_hash(new), g.user_id))
@@ -1530,8 +1695,13 @@ def login():
         cand = q("SELECT * FROM users WHERE phone=?", (ident,))
         if cand and not (cand[0].get('username') or ''):
             rows = cand
+    if rows and _too_many_attempts(('login', rows[0]['id'])):
+        return _attempts_refused()
     if not rows or not check_password_hash(rows[0]['pass_hash'], pw):
+        if rows:
+            _record_attempt_fail(('login', rows[0]['id']))
         return jsonify({'ok': False, 'error': 'Wrong username or password. Try again.'}), 401
+    _clear_attempts(('login', rows[0]['id']))
     if rows[0].get('blocked'):
         return jsonify({'ok': False, 'error': 'This account has been blocked. Contact Panther Data support.'}), 403
     if not rows[0].get('email_verified'):
@@ -1590,10 +1760,14 @@ def verify_login_code():
         _b = q("SELECT blocked FROM users WHERE id=?", (uid,))
         if _b and _b[0].get('blocked'):
             return jsonify({'ok': False, 'error': 'This account has been blocked. Contact Panther Data support.'}), 403
+    if _too_many_attempts(('login-code', uid)):
+        return _attempts_refused()
     rows = q("SELECT * FROM email_codes WHERE user_id=? AND purpose='login'", (uid,))
     chash = hashlib.sha256(code.encode()).hexdigest()
     if not rows or rows[0]['code_hash'] != chash:
+        _record_attempt_fail(('login-code', uid))
         return jsonify({'ok': False, 'error': 'Wrong code. Check the email and try again.'}), 400
+    _clear_attempts(('login-code', uid))
     if rows[0]['expires_at'] < now_iso():
         return jsonify({'ok': False, 'error': 'Code expired. Sign in again for a new one.'}), 400
     run("DELETE FROM email_codes WHERE user_id=? AND purpose='login'", (uid,))
@@ -1644,7 +1818,7 @@ def login_2fa():
 @auth
 def logout():
     tok = (request.headers.get('Authorization') or '').replace('Bearer ', '').strip()
-    run("DELETE FROM tokens WHERE token=?", (tok,))
+    run("DELETE FROM tokens WHERE token=?", (_token_hash(tok),))
     return jsonify({'ok': True})
 
 @app.get('/api/me')
@@ -4241,11 +4415,17 @@ def reset_password():
     if not rows:
         return jsonify({'ok': False, 'error': 'Wrong code. Check the email and try again.'}), 400
     uid = rows[0]['id']
+    if _too_many_attempts(('reset', uid)):
+        return _attempts_refused()
     chash = hashlib.sha256(code.encode()).hexdigest()
     grows = q("SELECT expires_at FROM email_codes WHERE user_id=? AND purpose='reset' AND code_hash=?",
               (uid, chash))
     if not grows:
+        _record_attempt_fail(('reset', uid))
         return jsonify({'ok': False, 'error': 'Wrong code. Check the email and try again.'}), 400
+    _clear_attempts(('reset', uid))
+    # A fresh password also ends any sign-in lockout the old one earned.
+    _clear_attempts(('login', uid))
     if grows[0]['expires_at'] < now_iso():
         return jsonify({'ok': False, 'error': 'Code expired. Request a new one.'}), 400
     run("UPDATE users SET pass_hash=? WHERE id=?", (generate_password_hash(pw), uid))
