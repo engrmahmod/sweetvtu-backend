@@ -1231,18 +1231,25 @@ def _http():
         _http_local.sess = sess
     return sess
 
-def legitdataway_token():
+def legitdataway_token(fresh=False):
     """AccessToken, cached for an hour. The docs say it never expires,
     yet the old code minted a fresh one before EVERY vending call, so
     every purchase paid two sequential provider round trips and the
     customer watched a spinner for the first one. The cache is keyed
     to the credentials (admin edits take effect at once) and dropped
     on any 401/403, so the next call mints fresh. A buy itself is
-    never retried."""
+    never retried.
+
+    fresh=True bypasses the cache READ (the new token still replaces
+    the cached one). Callers that need the auth response itself —
+    the wallet balance rides on it — must pass fresh=True: a cached
+    return carries no auth response, and a cached balance would be
+    stale money anyway."""
     who = hashlib.sha256(f"{S('LEGITDATAWAY_USERNAME')}:{S('LEGITDATAWAY_PASSWORD')}".encode()).hexdigest()
-    with _LW_TOKEN_LOCK:
-        if _LW_TOKEN['tok'] and _LW_TOKEN['who'] == who and time.time() - _LW_TOKEN['at'] < 3600:
-            return _LW_TOKEN['tok'], {}
+    if not fresh:
+        with _LW_TOKEN_LOCK:
+            if _LW_TOKEN['tok'] and _LW_TOKEN['who'] == who and time.time() - _LW_TOKEN['at'] < 3600:
+                return _LW_TOKEN['tok'], {}
     creds = base64.b64encode(f"{S('LEGITDATAWAY_USERNAME')}:{S('LEGITDATAWAY_PASSWORD')}".encode()).decode()
     r = _http().post(LEGITDATAWAY_BASE + '/api/user',
                       headers={'Authorization': f'Basic {creds}'}, timeout=30)
@@ -3543,7 +3550,7 @@ def provider_balance():
         elif prov == 'legitdataway':
             if not legitdataway_configured():
                 return jsonify({'ok': False, 'error': 'LegitDataWay username / password missing.'}), 502
-            _, auth_resp = legitdataway_token()
+            _, auth_resp = legitdataway_token(fresh=True)
         elif prov == 'fatizara':
             if not fatizara_configured():
                 return jsonify({'ok': False, 'error': 'Fatizara username / password missing.'}), 502
@@ -4437,7 +4444,7 @@ def admin_test_connection():
             if not legitdataway_configured():
                 return jsonify({'ok': False, 'detail': 'LegitDataWay username / password missing.'})
             try:
-                _, auth_resp = legitdataway_token()
+                _, auth_resp = legitdataway_token(fresh=True)
                 bal = auth_resp.get('balance')
                 detail = f"Auth OK — wallet balance ₦{bal}." if bal is not None else 'Auth OK.'
                 return jsonify({'ok': True, 'detail': detail})
