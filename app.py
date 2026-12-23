@@ -280,6 +280,10 @@ CLIENT_COL_READY = False
 # COST_COL_READY gates profit tracking: True once the transactions table
 # has a cost_price column, so buys keep working on any worker where the
 # ALTER has not landed yet (cost is then simply not recorded).
+# BALANCE_AFTER_READY is the same idea for wallet transfers: True once
+# transactions has a balance_after column. Until then the balance after
+# a transfer is still recorded in the row's meta and shown in history.
+BALANCE_AFTER_READY = False
 _SECURITY_COLS = (
     ("expires_at TEXT", "tokens"),
     ("last_seen TEXT", "tokens"),
@@ -399,7 +403,21 @@ def init_db():
              id {auto}, user_id INTEGER, type TEXT,
              service TEXT, description TEXT, amount REAL, direction TEXT,
              status TEXT DEFAULT 'successful', reference TEXT UNIQUE,
-             provider_ref TEXT, meta TEXT, created TEXT, cost_price REAL)""",
+             provider_ref TEXT, meta TEXT, created TEXT, cost_price REAL,
+             balance_after REAL)""",
+        # One row per completed wallet-to-wallet transfer, keyed by
+        # (sender, idempotency_key) so a retried request replays the
+        # original result instead of moving the money twice. The two
+        # history rows live in transactions (references <base>-OUT and
+        # <base>-IN); this table is the idempotency/audit record.
+        f"""CREATE TABLE IF NOT EXISTS wallet_transfers(
+             id {auto}, sender_id INTEGER, receiver_id INTEGER,
+             idempotency_key TEXT, payload_hash TEXT,
+             reference TEXT UNIQUE, amount REAL, note TEXT,
+             receiver_name TEXT, receiver_username TEXT,
+             sender_balance_after REAL, receiver_balance_after REAL,
+             created TEXT,
+             UNIQUE(sender_id, idempotency_key))""",
         """CREATE TABLE IF NOT EXISTS plan_prices(
              variation_code TEXT PRIMARY KEY, sell_price REAL, cost_price REAL,
              label TEXT, updated TEXT)""",
@@ -470,6 +488,7 @@ def init_db():
                      ("xpouch_ref TEXT", "users"), ("xpouch_acct TEXT", "users"),
                      ("xpouch_bank TEXT", "users"), ("xpouch_acct_name TEXT", "users"),
                      ("cost_price REAL", "transactions"),
+                     ("balance_after REAL", "transactions"),
                      ("updated_at TEXT", "settings"),
                      ("hidden INTEGER DEFAULT 0", "legitdataway_plans")):
         try:
@@ -491,6 +510,18 @@ def init_db():
             COST_COL_READY = 'cost_price' in cols
     except Exception:
         COST_COL_READY = False
+    # Wallet transfers: same pattern for transactions.balance_after.
+    global BALANCE_AFTER_READY
+    try:
+        if USE_PG:
+            rows = q("SELECT column_name FROM information_schema.columns "
+                     "WHERE table_name='transactions' AND column_name='balance_after'")
+            BALANCE_AFTER_READY = len(rows) > 0
+        else:
+            cols = [r['name'] for r in q("PRAGMA table_info(transactions)")]
+            BALANCE_AFTER_READY = 'balance_after' in cols
+    except Exception:
+        BALANCE_AFTER_READY = False
     # Referrals: same pattern — the referred_by column gates referral
     # counting and rewards, so a worker where the ALTER has not landed
     # simply does not attach referrals yet, instead of failing signups.
@@ -1985,7 +2016,8 @@ def _power_token_from_meta(meta):
 @app.get('/api/history')
 @auth
 def history():
-    rows = q("""SELECT type,service,description,amount,direction,status,reference,created,meta
+    bal_col = ",balance_after" if BALANCE_AFTER_READY else ""
+    rows = q(f"""SELECT type,service,description,amount,direction,status,reference,created,meta{bal_col}
                 FROM transactions WHERE user_id=? ORDER BY id DESC LIMIT 100""", (g.user_id,))
     out = []
     for r in rows:
@@ -1995,8 +2027,337 @@ def history():
             tok = _power_token_from_meta(meta)
             if tok:
                 d['token'] = tok
+        if d.get('type') == 'transfer':
+            # Surface the transfer detail recorded in meta (note,
+            # counterparty, shared reference, balance after). The raw
+            # meta itself is never sent, same as every other type.
+            try:
+                m = json.loads(meta) if isinstance(meta, str) else {}
+            except Exception:
+                m = {}
+            if isinstance(m, dict):
+                d['note'] = m.get('note') or ''
+                d['counterparty_name'] = m.get('counterparty_name') or ''
+                d['counterparty_username'] = m.get('counterparty_username') or ''
+                d['transfer_reference'] = m.get('transfer_reference') or ''
+                if d.get('balance_after') is None and m.get('balance_after') is not None:
+                    d['balance_after'] = m['balance_after']
         out.append(d)
     return jsonify({'ok': True, 'transactions': out})
+
+# ---------------- wallet-to-wallet transfer ----------------
+# A customer sends wallet balance to another Panther Data customer by
+# username or email. No provider is involved and no fee is taken: the
+# sender is debited and the receiver credited by the same amount in
+# ONE database transaction, with a history row on both sides.
+#
+# Limits follow the existing money conventions: whole naira only,
+# minimum ₦50 (the airtime minimum), maximum ₦50,000 per transfer
+# (the airtime cap). The transaction PIN is required exactly as for a
+# purchase (pin_required, with its lockout).
+#
+# Idempotency: the client sends an idempotency_key it generates for
+# one intended transfer and reuses on retry. A completed transfer is
+# stored under (sender, key); a retry with the same payload replays
+# the original response without moving money again, and the same key
+# with a different payload is a 409 conflict. Failed attempts (wrong
+# PIN, insufficient balance, unknown receiver...) store nothing, so
+# the key can still be used for the corrected attempt.
+TRANSFER_MIN = 50
+TRANSFER_MAX = 50000
+TRANSFER_NOTE_MAX = 100
+_TRANSFER_NOT_FOUND = 'No Panther Data account found for that username or email.'
+
+def _transfer_identifier(raw):
+    """Normalise a username/email identifier: trim, and accept the
+    '@username' form customers naturally type. Anything else is left
+    as-is and simply will not match an account."""
+    if not isinstance(raw, str):
+        return ''
+    s = raw.strip()
+    if s.startswith('@') and '@' not in s[1:]:
+        s = s[1:].strip()
+    return s
+
+def _sanitize_transfer_note(raw):
+    """Plain-text note, safe to store and show in both histories:
+    control characters and angle brackets removed, whitespace
+    collapsed to single spaces, capped at TRANSFER_NOTE_MAX chars."""
+    if not isinstance(raw, str):
+        return ''
+    # Also strip zero-width / bidi-override characters, which can
+    # make a note display as something other than what was stored.
+    s = re.sub(r'[\x00-\x1f\x7f<>\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]',
+               ' ', raw)
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s[:TRANSFER_NOTE_MAX].rstrip()
+
+def _parse_transfer_amount(raw):
+    """Whole-naira amount as int, or None if not a valid whole number.
+    Accepts 500, 500.0 and '500'; rejects 10.5, 'abc', True, None.
+    (Buys use int(...) which truncates 100.9 to 100 — a transfer must
+    never silently change the amount the sender typed.)"""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        # NaN/Infinity can arrive via JSON literals; int() on them raises.
+        if raw != raw or raw in (float('inf'), float('-inf')) or abs(raw) >= 1e15:
+            return None
+        return int(raw) if raw == int(raw) else None
+    if isinstance(raw, str) and re.match(r'^\d+$', raw.strip()):
+        return int(raw.strip())
+    return None
+
+def _resolve_transfer_receiver(identifier):
+    """The one account matching this username or email, or None.
+    Usernames are unique, but emails are not enforced unique at
+    signup, so an email shared by two accounts is ambiguous and
+    resolves to None — money must never guess its destination."""
+    blocked_col = "blocked" if NEW_COLS_READY else "0 AS blocked"
+    rows = q(f"SELECT id,name,username,email_verified,{blocked_col} FROM users "
+             "WHERE LOWER(username)=LOWER(?) OR LOWER(email)=LOWER(?)",
+             (identifier, identifier))
+    ids = {r['id'] for r in rows}
+    if len(ids) != 1:
+        return None
+    return rows[0]
+
+def _transfer_payload_hash(identifier, amount, note):
+    """Fingerprint of what the sender asked for, for idempotency
+    conflict detection. The PIN is deliberately NOT part of it."""
+    canon = json.dumps({'identifier': identifier.lower(), 'amount': amount,
+                        'note': note}, sort_keys=True)
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+def _transfer_response(row):
+    """The success body, built identically for the first execution
+    and for an idempotent replay. Only the SENDER's balance_after is
+    included — the receiver's balance is never revealed."""
+    return {'ok': True,
+            'reference': row['reference'],
+            'amount': int(float(row['amount'])),
+            'receiver': {'name': row.get('receiver_name') or '',
+                         'username': row.get('receiver_username') or ''},
+            'note': row.get('note') or '',
+            'balance_after': round(float(row['sender_balance_after']), 2),
+            'created': row['created']}
+
+def _execute_wallet_transfer(sender_id, receiver_id, amount, note,
+                             idem_key, payload_hash):
+    """Move the money atomically. Returns (http_status, body).
+
+    Both user rows are locked in id order (Postgres FOR UPDATE;
+    SQLite BEGIN IMMEDIATE), so simultaneous transfers — including
+    opposite directions between the same two people — serialise
+    instead of deadlocking or overdrawing. The idempotency record is
+    checked INSIDE the lock: a concurrent retry waits for the first
+    transfer to commit, then replays it. Receiver status is
+    re-checked under the lock, so an account blocked or unverified
+    between lookup and transfer cannot receive. receiver_id is None
+    when the identifier matched nobody; the sender row is still
+    locked so a replay/conflict is answered consistently."""
+    ph = '%s' if USE_PG else '?'
+    blocked_col = "blocked" if NEW_COLS_READY else "0 AS blocked"
+    con = db()
+    cur = None
+    try:
+        if USE_PG:
+            cur = con.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            cur.execute("SET LOCAL lock_timeout = '10s'")
+        else:
+            con.isolation_level = None
+            cur = con.cursor()
+            cur.execute("PRAGMA busy_timeout = 15000")
+            cur.execute("BEGIN IMMEDIATE")
+        lock_ids = sorted({sender_id, receiver_id} - {None})
+        marks = ','.join([ph] * len(lock_ids))
+        cur.execute(f"SELECT id,name,username,email_verified,wallet,{blocked_col} "
+                    f"FROM users WHERE id IN ({marks}) ORDER BY id"
+                    + (" FOR UPDATE" if USE_PG else ""), tuple(lock_ids))
+        users = {r['id']: dict(r) for r in cur.fetchall()}
+
+        cur.execute(f"SELECT * FROM wallet_transfers "
+                    f"WHERE sender_id={ph} AND idempotency_key={ph}",
+                    (sender_id, idem_key))
+        existing = cur.fetchone()
+        if existing:
+            con.rollback()
+            existing = dict(existing)
+            if existing.get('payload_hash') != payload_hash:
+                return 409, {'ok': False, 'error': 'This transfer was already '
+                             'sent with different details. Start a new transfer.'}
+            return 200, _transfer_response(existing)
+
+        sender = users.get(sender_id)
+        receiver = users.get(receiver_id) if receiver_id else None
+        if not sender:
+            con.rollback()
+            return 401, {'ok': False, 'error': 'Session expired. Sign in again.'}
+        if sender.get('blocked'):
+            con.rollback()
+            return 403, {'ok': False, 'error': 'This account has been blocked. '
+                         'Contact Panther Data support.'}
+        if not sender.get('email_verified'):
+            con.rollback()
+            return 403, {'ok': False, 'error': 'Please verify your email first '
+                         '— check your inbox for the code.'}
+        if receiver_id == sender_id:
+            con.rollback()
+            return 400, {'ok': False, 'error': 'You cannot transfer to yourself.'}
+        if not receiver or receiver.get('blocked') or not receiver.get('email_verified'):
+            # One generic answer for unknown / blocked / unverified /
+            # ambiguous, so the endpoint cannot be used to probe
+            # which accounts exist or what state they are in.
+            con.rollback()
+            return 404, {'ok': False, 'error': _TRANSFER_NOT_FOUND}
+        sender_bal = round(float(sender.get('wallet') or 0), 2)
+        receiver_bal = round(float(receiver.get('wallet') or 0), 2)
+        if sender_bal < amount:
+            con.rollback()
+            return 400, {'ok': False, 'error': 'Insufficient wallet balance. '
+                         'Please fund your wallet.'}
+        new_sender_bal = round(sender_bal - amount, 2)
+        new_receiver_bal = round(receiver_bal + amount, 2)
+        base_ref = 'SVT' + secrets.token_hex(6).upper()
+        ts = now_iso()
+        sender_label = ('@' + sender['username']) if sender.get('username') \
+            else (sender.get('name') or 'a Panther Data customer')
+        receiver_label = ('@' + receiver['username']) if receiver.get('username') \
+            else (receiver.get('name') or 'a Panther Data customer')
+        # Absolute balances under the row locks (not wallet=wallet±x),
+        # so float dust can never leave a balance a fraction of a
+        # kobo away from the balance_after recorded in history.
+        cur.execute(f"UPDATE users SET wallet={ph} WHERE id={ph}",
+                    (new_sender_bal, sender_id))
+        cur.execute(f"UPDATE users SET wallet={ph} WHERE id={ph}",
+                    (new_receiver_bal, receiver_id))
+        bal_cols = ",balance_after" if BALANCE_AFTER_READY else ""
+        bal_mark = f",{ph}" if BALANCE_AFTER_READY else ""
+        for uid, direction, desc, counterparty, bal_after, suffix in (
+                (sender_id, 'out', f'Wallet transfer to {receiver_label}',
+                 receiver, new_sender_bal, '-OUT'),
+                (receiver_id, 'in', f'Wallet transfer from {sender_label}',
+                 sender, new_receiver_bal, '-IN')):
+            meta = json.dumps({
+                'transfer_reference': base_ref,
+                'counterparty_name': counterparty.get('name') or '',
+                'counterparty_username': counterparty.get('username') or '',
+                'note': note,
+                'balance_after': bal_after})
+            params = (uid, desc, float(amount), direction,
+                      base_ref + suffix, meta, ts)
+            if BALANCE_AFTER_READY:
+                params = params + (bal_after,)
+            cur.execute(f"""INSERT INTO transactions(user_id,type,service,description,
+                         amount,direction,status,reference,meta,created{bal_cols})
+                         VALUES({ph},'transfer','wallet',{ph},{ph},{ph},
+                         'successful',{ph},{ph},{ph}{bal_mark})""", params)
+        row = {'reference': base_ref, 'amount': float(amount), 'note': note,
+               'receiver_name': receiver.get('name') or '',
+               'receiver_username': receiver.get('username') or '',
+               'sender_balance_after': new_sender_bal, 'created': ts}
+        cur.execute(f"""INSERT INTO wallet_transfers(sender_id,receiver_id,
+                     idempotency_key,payload_hash,reference,amount,note,
+                     receiver_name,receiver_username,sender_balance_after,
+                     receiver_balance_after,created)
+                     VALUES({ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph},{ph})""",
+                    (sender_id, receiver_id, idem_key, payload_hash, base_ref,
+                     float(amount), note, row['receiver_name'],
+                     row['receiver_username'], new_sender_bal,
+                     new_receiver_bal, ts))
+        con.commit()
+        return 200, _transfer_response(row)
+    except Exception as e:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        # Unique-violation backstop (the locks above should already
+        # serialise same-sender retries): if a completed transfer now
+        # exists under this key, answer replay/conflict from it.
+        if isinstance(e, sqlite3.IntegrityError) or getattr(e, 'pgcode', '') == '23505':
+            try:
+                rows = q("SELECT * FROM wallet_transfers "
+                         "WHERE sender_id=? AND idempotency_key=?",
+                         (sender_id, idem_key))
+            except Exception:
+                rows = []
+            if rows:
+                if rows[0].get('payload_hash') != payload_hash:
+                    return 409, {'ok': False, 'error': 'This transfer was already '
+                                 'sent with different details. Start a new transfer.'}
+                return 200, _transfer_response(rows[0])
+        print(f"[wallet-transfer] failed: {type(e).__name__}: {e}", flush=True)
+        return 500, {'ok': False, 'error': 'Transfer could not be completed. '
+                     'Please try again.'}
+    finally:
+        try:
+            if cur is not None:
+                cur.close()
+        except Exception:
+            pass
+        if not USE_PG:
+            con.close()
+
+@app.post('/api/wallet/transfer/lookup')
+@limiter.limit('10 per minute')
+@auth
+def wallet_transfer_lookup():
+    """Confirm who a transfer would go to. Returns ONLY found, name
+    and username — never email, phone or balance. Unknown, blocked,
+    unverified, ambiguous and own-account identifiers all answer the
+    same generic found:false, and repeated misses are limited per
+    account on top of the per-IP limiter, so this cannot be used to
+    enumerate customers."""
+    d = request.get_json(force=True, silent=True) or {}
+    identifier = _transfer_identifier(d.get('identifier'))
+    if not identifier or len(identifier) > 254:
+        return jsonify({'ok': False, 'error': 'Enter a username or email.'}), 400
+    if _too_many_attempts(('transfer-lookup', g.user_id), limit=30):
+        return _attempts_refused()
+    row = _resolve_transfer_receiver(identifier)
+    if (not row or row['id'] == g.user_id or row.get('blocked')
+            or not row.get('email_verified')):
+        _record_attempt_fail(('transfer-lookup', g.user_id))
+        return jsonify({'ok': True, 'found': False})
+    return jsonify({'ok': True, 'found': True,
+                    'name': row.get('name') or '',
+                    'username': row.get('username') or ''})
+
+@app.post('/api/wallet/transfer')
+@limiter.limit('10 per minute')
+@auth
+@pin_required
+def wallet_transfer():
+    """Send wallet balance to another Panther Data customer.
+    Body: {identifier, amount, pin, note?, idempotency_key}."""
+    d = request.get_json(force=True, silent=True) or {}
+    identifier = _transfer_identifier(d.get('identifier'))
+    if not identifier or len(identifier) > 254:
+        return jsonify({'ok': False, 'error': 'Enter a username or email.'}), 400
+    amount = _parse_transfer_amount(d.get('amount'))
+    if amount is None or amount <= 0:
+        return jsonify({'ok': False,
+                        'error': 'Enter a valid amount in whole naira.'}), 400
+    if amount < TRANSFER_MIN:
+        return jsonify({'ok': False,
+                        'error': f'Minimum transfer is ₦{TRANSFER_MIN:,}.'}), 400
+    if amount > TRANSFER_MAX:
+        return jsonify({'ok': False, 'error': f'Maximum transfer is '
+                        f'₦{TRANSFER_MAX:,} per transfer.'}), 400
+    idem_key = d.get('idempotency_key')
+    if (not isinstance(idem_key, str)
+            or not re.fullmatch(r'[A-Za-z0-9._:-]{8,128}', idem_key)):
+        return jsonify({'ok': False, 'error': 'Missing transfer reference. '
+                        'Please try again.'}), 400
+    note = _sanitize_transfer_note(d.get('note'))
+    receiver = _resolve_transfer_receiver(identifier)
+    status, body = _execute_wallet_transfer(
+        g.user_id, receiver['id'] if receiver else None, amount, note,
+        idem_key, _transfer_payload_hash(identifier, amount, note))
+    return jsonify(body), status
 
 # ---------------- wallet funding (Paystack) ----------------
 @app.post('/api/fund/initialize')
