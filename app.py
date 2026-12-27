@@ -1446,9 +1446,49 @@ def _debit_wallet(user_id, amount, desc, tx_type, service, cost_price=None):
         if not USE_PG: con.close()
     return ref, None
 
+def _power_token_from_meta(meta):
+    """Extract a prepaid electricity token from a provider response or a
+    stored transaction meta blob.
+
+    Providers do not agree on the shape: the token may be top-level, under
+    'data', inside the stored {'token': ..., 'raw': ...} wrapper, or named
+    electricity_token / token_code / pin. Search all of those, coerce the
+    value to a string (a numeric token must never crash a client cast), and
+    strip a redundant "Token :" label some providers prefix. Returns ''
+    when no token is present (e.g. postpaid bills have no token at all).
+    """
+    try:
+        m = json.loads(meta) if isinstance(meta, str) else (meta or {})
+    except Exception:
+        return ''
+    if not isinstance(m, dict):
+        return ''
+    raw = m.get('raw') if isinstance(m.get('raw'), dict) else {}
+    content = m.get('content') if isinstance(m.get('content'), dict) else {}
+    nodes = (
+        m,
+        raw,
+        raw.get('data') if isinstance(raw.get('data'), dict) else {},
+        m.get('data') if isinstance(m.get('data'), dict) else {},
+        content,
+        content.get('transactions') if isinstance(content.get('transactions'), dict) else {},
+    )
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        for key in ('token', 'electricity_token', 'token_code', 'pin'):
+            v = node.get(key)
+            if v is not None and str(v).strip():
+                return re.sub(r'^token\s*:\s*', '', str(v).strip(), flags=re.I)
+    return ''
+
 def _settle_wallet(user_id, ref, amount, ok, provider_ref, token, raw, err_text):
     """Mark the pending transaction successful, or refund + mark failed.
     Returns (ok, info) in the same shape as the old debit_and_buy."""
+    # Buy paths already extracted the power token; here only coerce/strip
+    # it. Never mine `raw` here: non-power responses may carry a `pin`
+    # field that is not an electricity token.
+    token = _power_token_from_meta({'token': token})
     if ok:
         run("UPDATE transactions SET status='successful', provider_ref=?, meta=? WHERE reference=?",
             (provider_ref, json.dumps({'token': token, 'raw': raw})[:4000], ref))
@@ -1486,7 +1526,7 @@ def debit_and_buy(user_id, amount, desc, tx_type, service, vt_payload, cost_pric
     content = resp.get('content') or {}
     txns = content.get('transactions') or {}
     provider_ref = txns.get('transactionId') or content.get('transactionId') or ''
-    token = (txns.get('token') or content.get('token') or '')
+    token = _power_token_from_meta(resp) if tx_type == 'power' else ''
     err_text = ((content.get('errors') or '') if isinstance(content, dict) else '') or resp.get('response_description') or 'Purchase failed.'
     return _settle_wallet(user_id, ref, amount, ok, provider_ref, token, resp, err_text)
 
@@ -1505,7 +1545,7 @@ def debit_and_buy_fatizara(user_id, amount, desc, tx_type, service, endpoint, fz
         resp = {'status': 'failed', 'message': str(e)}
     ok = (resp.get('status') or '').lower() in ('success', 'successful')
     provider_ref = resp.get('request-id') or resp.get('request_id') or ''
-    token = resp.get('token') or ''
+    token = _power_token_from_meta(resp) if tx_type == 'power' else ''
     err_text = resp.get('message') or resp.get('error') or 'Purchase failed.'
     return _settle_wallet(user_id, ref, amount, ok, provider_ref, token, resp, err_text)
 
@@ -1527,13 +1567,13 @@ def debit_and_buy_bilal(user_id, amount, desc, tx_type, service, endpoint, bl_pa
         resp = {'status': 'failed', 'message': str(e)}
     status = (resp.get('status') or '').lower()
     provider_ref = resp.get('request-id') or resp.get('request_id') or rid
-    token = resp.get('token') or ''
+    token = _power_token_from_meta(resp) if tx_type == 'power' else ''
     if status == 'pending':
         # Keep the debit, keep the transaction pending, remember the Bilal
         # request-id as provider_ref so requery can find it later.
         run("UPDATE transactions SET provider_ref=?, meta=? WHERE reference=?",
-            (provider_ref, json.dumps(resp)[:4000], ref))
-        return False, {'pending': True, 'reference': ref,
+            (provider_ref, json.dumps({'token': token, 'raw': resp})[:4000], ref))
+        return False, {'pending': True, 'reference': ref, 'token': token,
                        'error': 'Purchase is processing at Bilal. It stays pending until confirmed — check back shortly.'}
     ok = status in ('success', 'successful')
     err_text = resp.get('message') or resp.get('error') or 'Purchase failed.'
@@ -1562,16 +1602,16 @@ def debit_and_buy_legitdataway(user_id, amount, desc, tx_type, service, endpoint
         replied = False
     status = (resp.get('status') or '').lower()
     provider_ref = resp.get('request-id') or resp.get('request_id') or rid
-    token = resp.get('token') or ''
+    token = _power_token_from_meta(resp) if tx_type == 'power' else ''
     print(f"[buy-timing] type={tx_type} provider={time.time()-_t0:.2f}s status={status or 'no-reply'}", flush=True)
     if not replied or status == 'pending':
         # No reply, or provider says pending: keep the debit, keep pending.
         run("UPDATE transactions SET provider_ref=?, meta=? WHERE reference=?",
-            (provider_ref, json.dumps(resp)[:4000], ref))
+            (provider_ref, json.dumps({'token': token, 'raw': resp})[:4000], ref))
         msg = ('No reply from LegitDataWay yet. It stays pending until confirmed — check back shortly.'
                if not replied else
                'Purchase is processing at LegitDataWay. It stays pending until confirmed — check back shortly.')
-        return False, {'pending': True, 'reference': ref, 'error': msg}
+        return False, {'pending': True, 'reference': ref, 'token': token, 'error': msg}
     ok = status in ('success', 'successful')
     # Never show the provider's raw message to the customer: LegitDataWay's
     # failure text describes the merchant-side refund (its discounted charge
@@ -1987,32 +2027,6 @@ def logout():
 def me():
     return jsonify({'ok': True, 'user': get_user(g.user_id)})
 
-def _power_token_from_meta(meta):
-    """Extract a prepaid electricity token from a stored transaction meta blob.
-    Sync-settled buys store {'token': ..., 'raw': ...}; webhook-settled buys
-    store the raw webhook payload, which may carry the token at top level or
-    under 'data'. Returns '' when no token is on file (e.g. postpaid bills,
-    which have no token at all)."""
-    try:
-        m = json.loads(meta) if isinstance(meta, str) else (meta or {})
-    except Exception:
-        return ''
-    if not isinstance(m, dict):
-        return ''
-    raw = m.get('raw') if isinstance(m.get('raw'), dict) else {}
-    for node in (m, raw, raw.get('data') if isinstance(raw.get('data'), dict) else {},
-                 m.get('data') if isinstance(m.get('data'), dict) else {}):
-        if not isinstance(node, dict):
-            continue
-        for key in ('token', 'electricity_token', 'token_code', 'pin'):
-            v = node.get(key)
-            if v:
-                # Providers (Bilal) prefix the value with a "Token :" label;
-                # the receipt box already labels it, so drop the redundant
-                # prefix to keep the token on one short line.
-                return re.sub(r'^token\s*:\s*', '', str(v).strip(), flags=re.I)
-    return ''
-
 @app.get('/api/history')
 @auth
 def history():
@@ -2024,9 +2038,7 @@ def history():
         d = dict(r)
         meta = d.pop('meta', None)
         if d.get('type') == 'power':
-            tok = _power_token_from_meta(meta)
-            if tok:
-                d['token'] = tok
+            d['token'] = str(_power_token_from_meta(meta) or '')
         if d.get('type') == 'transfer':
             # Surface the transfer detail recorded in meta (note,
             # counterparty, shared reference, balance after). The raw
@@ -4413,13 +4425,15 @@ def legitdataway_webhook():
             if status == 'fail':
                 cur.execute("UPDATE users SET wallet=wallet+%s WHERE id=%s", (t['amount'], t['user_id']))
             cur.execute("UPDATE transactions SET status=%s, meta=%s WHERE reference=%s",
-                        ('successful' if status == 'success' else 'failed', json.dumps(d)[:4000], t['reference']))
+                        ('successful' if status == 'success' else 'failed',
+                         json.dumps({'token': _power_token_from_meta(d), 'raw': d})[:4000], t['reference']))
             con.commit(); cur.close()
         else:
             if status == 'fail':
                 con.execute("UPDATE users SET wallet=wallet+? WHERE id=?", (t['amount'], t['user_id']))
             con.execute("UPDATE transactions SET status=?, meta=? WHERE reference=?",
-                        ('successful' if status == 'success' else 'failed', json.dumps(d)[:4000], t['reference']))
+                        ('successful' if status == 'success' else 'failed',
+                         json.dumps({'token': _power_token_from_meta(d), 'raw': d})[:4000], t['reference']))
             con.commit()
     finally:
         if not USE_PG: con.close()
@@ -4999,13 +5013,13 @@ def admin_transaction_resolve():
     outcome = (d.get('outcome') or '').strip().lower()
     if outcome not in ('failed', 'successful'):
         return jsonify({'ok': False, 'error': "Outcome must be 'failed' or 'successful'."}), 400
-    rows = q("SELECT user_id, amount, status FROM transactions WHERE reference=?", (ref,))
+    rows = q("SELECT user_id, amount, status, meta FROM transactions WHERE reference=?", (ref,))
     if not rows:
         return jsonify({'ok': False, 'error': 'Transaction not found.'}), 404
     t = rows[0]
     if t['status'] != 'pending':
         return jsonify({'ok': False, 'error': 'Only pending transactions can be resolved.'}), 400
-    note = json.dumps({'admin_resolved': outcome, 'note': 'Resolved by admin from provider record.'})
+    note = json.dumps({'admin_resolved': outcome, 'token': _power_token_from_meta(t.get('meta')), 'note': 'Resolved by admin from provider record.'})
     con = db()
     try:
         if USE_PG:
