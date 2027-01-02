@@ -4535,11 +4535,24 @@ def bilal_requery():
         return jsonify({'ok': True, 'status': 'failed', 'refunded': True})
     return jsonify({'ok': True, 'status': tstatus or 'pending'})
 
+def _export_page():
+    """limit/offset for the read-only export lists. Defaults keep the old
+    behaviour exactly (latest 500) for the admin page; the daily backup
+    pages with ?limit=500&offset=N so older rows are never dropped once
+    the table passes 500 (transactions reached 494 on 2026-12-28)."""
+    try: limit = int(request.args.get('limit') or 500)
+    except (TypeError, ValueError): limit = 500
+    try: offset = int(request.args.get('offset') or 0)
+    except (TypeError, ValueError): offset = 0
+    return max(1, min(limit, 1000)), max(0, offset)
+
 @app.get('/api/admin/users')
 @admin_export_auth
 def admin_users():
+    limit, offset = _export_page()
     return jsonify({'ok': True, 'users': q(
-        "SELECT id,name,username,phone,email,email_verified,blocked,wallet,created,referred_by FROM users ORDER BY id DESC LIMIT 500")})
+        "SELECT id,name,username,phone,email,email_verified,blocked,wallet,created,referred_by FROM users ORDER BY id DESC LIMIT ? OFFSET ?",
+        (limit, offset))})
 
 @app.post('/api/admin/wallet')
 @admin_session_auth
@@ -4575,9 +4588,10 @@ def admin_wallet():
 @app.get('/api/admin/transactions')
 @admin_export_auth
 def admin_txs():
+    limit, offset = _export_page()
     return jsonify({'ok': True, 'transactions': q(
         """SELECT t.*, u.phone FROM transactions t LEFT JOIN users u ON u.id=t.user_id
-           ORDER BY t.id DESC LIMIT 500""")})
+           ORDER BY t.id DESC LIMIT ? OFFSET ?""", (limit, offset))})
 
 @app.get('/api/admin/prices')
 @admin_export_auth
